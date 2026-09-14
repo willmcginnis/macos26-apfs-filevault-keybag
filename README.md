@@ -44,11 +44,54 @@ This write-up serves two audiences:
 
 ---
 
+## STATUS, 2026-09-14: what changed since this was written
+
+This document was written against Virtualization.framework guests on macOS 26.5.2 and 26.3 in
+July 2026, with the keybag byte format taken from a single 26.5.2 sample. Everything below still describes that sample accurately. Four things measured
+since then change how far it generalises, and the first two narrow claims made above.
+
+**1. The container keybag is sometimes stored PLAINTEXT, and decrypting it destroys it.**
+On a macOS 14.8.7 guest the container keybag verifies its own APFS Fletcher-64 and carries
+the `keys` object type as read, with no decryption. libfsapfs decrypts unconditionally, so
+it turns a valid plaintext keybag into garbage. Filed as
+[libyal/libfsapfs#90](https://github.com/libyal/libfsapfs/issues/90) with a proposed fix in
+[PR #91](https://github.com/libyal/libfsapfs/pull/91), open at the time of writing, so a current
+libfsapfs still has this behaviour. So "parse the keybag records" is not
+a single path: a reader has to decide whether the block needs decrypting at all, and the
+honest test is the block's own checksum plus object type.
+
+**2. On PHYSICAL Apple Silicon the container keybag did not decrypt at all.** Measured on an
+M1 with a real Secure Enclave, macOS 26.6.2, FileVault on: 42 (key, tweak) combinations, the
+container UUID plus all five volume UUIDs across 7 tweak conventions including libfsapfs's
+own, every one rejected by the decrypted block's own Fletcher-64 and object type. Every
+container keybag from a VM or a software encrypted disk image that is encrypted on disk does
+decrypt, across macOS 10.15.7, 12.7.6, 13.7.8, 15.7.7 and 26.6.2 and both architectures, so
+the instrument returns a yes on demand. No mechanism is established; a Secure Enclave held
+media key is a hypothesis only, and it is one machine on one build. It also does not separate
+"physical" from "Apple Silicon with a real Secure Enclave", since no VM in the set has one.
+
+**3. Two parsing traps that will silently produce a wrong answer.** Keybag entries begin at
+offset **48**, not 40: `kb_locker` carries `padding[8]` after `kl_nbytes`, and at offset 40
+the walk finds no type 2 entry in any block. And **block 0's superblock can be stale**; the
+live `nx_keylocker` pointer must come from scanning the checkpoint descriptor area for the
+highest transaction id. Measured on a macOS 26.6.2 guest: after `fdesetup enable` the keylocker moved while block
+0 stayed behind, so parsing block 0 reported zero VEK records on a machine with FileVault on.
+
+**4. The expanded shape is not explained by the FileVault enablement path.** A macOS 12.7.6
+Intel guest with FileVault genuinely enabled through `fdesetup` is legacy shape throughout
+(outer 122, short form, keyblob `[2]` of 8, no `[8]`). Within a single macOS 26 container,
+the Data volume of the OS install is expanded (outer content 384, which is the 388 byte
+record of Part 1 counted with its tag and length bytes, `0x82`, `[2]` of 22, `[8]` of 184) while
+an added volume encrypted with `diskutil apfs encryptVolume -user disk` is legacy. Creation
+path, volume role and crypto user set all move together there, so that sample does not
+isolate which. Discussion with the libfsapfs and libfvde author is on
+[dfirlabs/apfs-specimens#2](https://github.com/dfirlabs/apfs-specimens/pull/2).
+
 ## TL;DR — what unlocks offline, and what doesn't
 
 | Approach (VM stopped, `disk.img` as a file on the host) | Result | Why |
 |---|---|---|
-| **Parse the keybag records** | works | Container keybag is AES-XTS under a key derived from the container UUID — no secret needed. Needs the parser fixes in Part 1. |
+| **Parse the keybag records** | works **on this class of guest** | Container keybag is AES-XTS under a key derived from the container UUID, so no secret is needed. Parser fixes from Part 1 are now upstream in libfsapfs (PR #89, merged 2026-09-13). **Two later findings narrow this row and are detailed in the 2026-09-14 status block above: the container keybag is sometimes stored PLAINTEXT, where decrypting it destroys it; and on a PHYSICAL Apple Silicon Mac it did not decrypt with the container UUID at all.** |
 | **Password → PBKDF2 → RFC-3394 unwrap of the KEK** | **FAILS** | The KEK is wrapped by a context that is not on disk. On a Virtualization.framework guest that context is the out-of-process **virtual Secure Enclave** (inference). ~150 enumerated variants, two independent implementations, and a second tool (apfs-fuse) all fail the RFC-3394 integrity check. |
 | **Personal Recovery Key (PRK) → RFC-3394 unwrap** | **FAILS (structural)** | The recovery record is an ordinary KEK record (Apple's standard recovery crypto-user UUID `EBC6C064-0000-11AA-AA11-00306543ECAC`) carrying the **same 16-byte wrapping-context value** as the password KEK, so the same SEP binding applies. (Empirically confirmed 2026-07-28: on a fresh install we CAPTURED the actual Personal Recovery Key and tested it — `libfsapfs`'s recovery-password unlock with the correct PRK still FAILS offline, matching the structural argument.) |
 | **Boot once, read the VEK out of guest kernel RAM, then mount `disk.img` offline forever** | **WORKS** | Bulk FileVault decryption in this guest is *software* AES-XTS (no hardware AES engine services bulk reads), so the unwrapped volume key sits in guest kernel memory while the volume is mounted. Extract it, inject it into a patched libfsapfs, mount the image offline thereafter. |
@@ -238,7 +281,9 @@ above is, as far as the prior-art check below found, undocumented in public.
 ## The libfsapfs fixes
 
 To bring libfsapfs 20240429 up to parsing a macOS 26 keybag (verified against a
-patched build that reads both record types):
+patched build that reads both record types). **Items 1 to 5 landed upstream as
+[libyal/libfsapfs#89](https://github.com/libyal/libfsapfs/pull/89), merged 2026-09-13**,
+so a current libfsapfs no longer needs them applied by hand:
 
 1. **DER long-form length endianness (upstream bug).** libfsapfs reads `0x82`
    long-form lengths with `byte_stream_copy_to_uint16_little_endian`, but DER
@@ -754,7 +799,10 @@ disk is never mounted or written.
 - The on-disk keybag byte layout (KEK records, expanded 388-byte VEK entry) and all
   the length checks; the libfsapfs parser bugs (DER big-endian, nested long-form,
   22-byte metadata, `[4]`/`[5]` guards); the container keybag opening with no secret
-  (container-UUID-derived key).
+  (container-UUID-derived key) **on Virtualization.framework guests and software
+  encrypted disk images**. See the 2026-09-14 status block: the container keybag is
+  sometimes stored PLAINTEXT, where decrypting it destroys it, and on a physical
+  Apple Silicon Mac it did not decrypt with the container UUID at all.
 - Password offline unwrap fails the RFC-3394 integrity check with the correct password
   (~150-combo sweep, cross-checked with two independent unwrap implementations).
 - Bulk FileVault decryption in this guest is software AES-XTS, and the unwrapped VEK
