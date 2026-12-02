@@ -25,75 +25,30 @@ This write-up serves two audiences:
 > volume.** Host SIP was never disabled at any point; only *guest* SIP-off (inside a
 > VM the author controls) is used, which is a supported operation on a machine you own.
 
-> **Verification status (updated 2026-07-28).** The **VEK-from-RAM → offline-mount**
-> method is now **verified end-to-end** on a genuinely-new volume — real directory listing
-> + file contents + a failing 1-bit-flip negative control, with the target `disk.img`
-> **SHA-256 identical before and after.** (The on-disk per-volume **HKDF key-derivation**
-> of Part 3 remains characterized from static disassembly — end-to-end reproduction still
-> pending.) What
-> changed the *other* way: the **"universal same-account offline-unlock"** (Part 5) is
-> now **DISPROVEN across independently-created installs (distinct vSEP lineages)** — the
-> account KEK is bound to the VM's vSEP identity, so it holds only within a *shared-vSEP
-> clone family*. Shown **same-host** (a foreign-lineage reader rejects the correct
-> password AND the correct recovery key); whether the same bundle unlocks after a move to
-> a **different physical host** was not tested (the host-SEP design strongly implies not,
-> but that portability is an inference, not a measured result). The earlier "deterministic KEK across independent volumes" reading was
-> **clone-inheritance** from a shared base image (see Part 5). Everything else — the
-> on-disk keybag format, the failing password/PRK offline paths, and single-volume
-> VEK-from-RAM recovery — remains empirically verified.
+> **Verification status.** The **VEK-from-RAM → offline-mount** method is **verified
+> end-to-end** on a genuinely-new volume — real directory listing + file contents + a failing
+> 1-bit-flip negative control, with the target `disk.img` **SHA-256 identical before and
+> after.** (The on-disk per-volume **HKDF key-derivation** of Part 3 remains characterized
+> from static disassembly — end-to-end reproduction still pending.) The **"universal
+> same-account offline-unlock"** is **DISPROVEN across independently-created installs
+> (distinct vSEP lineages)** (Part 5) — the account KEK is bound to the VM's vSEP identity, so
+> it holds only within a *shared-vSEP clone family*. Shown **same-host** (a foreign-lineage
+> reader rejects the correct password AND the correct recovery key); whether the same bundle
+> unlocks after a move to a **different physical host** was not tested (the host-SEP design
+> strongly implies not, but that portability is an inference, not a measured result).
+> The byte-identical KEK records observed across volumes were **clone-inheritance** from a shared base
+> image (Part 5). Everything else — the on-disk keybag format, the failing password/PRK
+> offline paths, and single-volume VEK-from-RAM recovery — is empirically verified.
 
 ---
-
-## STATUS, 2026-09-14: what changed since this was written
-
-This document was written against Virtualization.framework guests on macOS 26.5.2 and 26.3 in
-July 2026, with the keybag byte format taken from a single 26.5.2 sample. Everything below still describes that sample accurately. Four things measured
-since then change how far it generalises, and the first two narrow claims made above.
-
-**1. The container keybag is sometimes stored PLAINTEXT, and decrypting it destroys it.**
-On a macOS 14.8.7 guest the container keybag verifies its own APFS Fletcher-64 and carries
-the `keys` object type as read, with no decryption. libfsapfs decrypts unconditionally, so
-it turns a valid plaintext keybag into garbage. Filed as
-[libyal/libfsapfs#90](https://github.com/libyal/libfsapfs/issues/90) with a proposed fix in
-[PR #91](https://github.com/libyal/libfsapfs/pull/91), open at the time of writing, so a current
-libfsapfs still has this behaviour. So "parse the keybag records" is not
-a single path: a reader has to decide whether the block needs decrypting at all, and the
-honest test is the block's own checksum plus object type.
-
-**2. On PHYSICAL Apple Silicon the container keybag did not decrypt at all.** Measured on an
-M1 with a real Secure Enclave, macOS 26.6.2, FileVault on: 42 (key, tweak) combinations, the
-container UUID plus all five volume UUIDs across 7 tweak conventions including libfsapfs's
-own, every one rejected by the decrypted block's own Fletcher-64 and object type. Every
-container keybag from a VM or a software encrypted disk image that is encrypted on disk does
-decrypt, across macOS 10.15.7, 12.7.6, 13.7.8, 15.7.7 and 26.6.2 and both architectures, so
-the instrument returns a yes on demand. No mechanism is established; a Secure Enclave held
-media key is a hypothesis only, and it is one machine on one build. It also does not separate
-"physical" from "Apple Silicon with a real Secure Enclave", since no VM in the set has one.
-
-**3. Two parsing traps that will silently produce a wrong answer.** Keybag entries begin at
-offset **48**, not 40: `kb_locker` carries `padding[8]` after `kl_nbytes`, and at offset 40
-the walk finds no type 2 entry in any block. And **block 0's superblock can be stale**; the
-live `nx_keylocker` pointer must come from scanning the checkpoint descriptor area for the
-highest transaction id. Measured on a macOS 26.6.2 guest: after `fdesetup enable` the keylocker moved while block
-0 stayed behind, so parsing block 0 reported zero VEK records on a machine with FileVault on.
-
-**4. The expanded shape is not explained by the FileVault enablement path.** A macOS 12.7.6
-Intel guest with FileVault genuinely enabled through `fdesetup` is legacy shape throughout
-(outer 122, short form, keyblob `[2]` of 8, no `[8]`). Within a single macOS 26 container,
-the Data volume of the OS install is expanded (outer content 384, which is the 388 byte
-record of Part 1 counted with its tag and length bytes, `0x82`, `[2]` of 22, `[8]` of 184) while
-an added volume encrypted with `diskutil apfs encryptVolume -user disk` is legacy. Creation
-path, volume role and crypto user set all move together there, so that sample does not
-isolate which. Discussion with the libfsapfs and libfvde author is on
-[dfirlabs/apfs-specimens#2](https://github.com/dfirlabs/apfs-specimens/pull/2).
 
 ## TL;DR — what unlocks offline, and what doesn't
 
 | Approach (VM stopped, `disk.img` as a file on the host) | Result | Why |
 |---|---|---|
-| **Parse the keybag records** | works **on this class of guest** | Container keybag is AES-XTS under a key derived from the container UUID, so no secret is needed. Parser fixes from Part 1 are now upstream in libfsapfs (PR #89, merged 2026-09-13). **Two later findings narrow this row and are detailed in the 2026-09-14 status block above: the container keybag is sometimes stored PLAINTEXT, where decrypting it destroys it; and on a PHYSICAL Apple Silicon Mac it did not decrypt with the container UUID at all.** |
+| **Parse the keybag records** | works **on this class of guest** | Container keybag is AES-XTS under a key derived from the container UUID, so no secret is needed. Parser fixes from Part 1 are upstream in libfsapfs (PR #89, in release 20260921). **Two exceptions narrow this row (Part 1, "What a keybag reader must also handle"): the container keybag is sometimes stored PLAINTEXT, where decrypting it destroys it; and on a PHYSICAL Apple Silicon Mac it did not decrypt with the container UUID at all.** |
 | **Password → PBKDF2 → RFC-3394 unwrap of the KEK** | **FAILS** | The KEK is wrapped by a context that is not on disk. On a Virtualization.framework guest that context is the out-of-process **virtual Secure Enclave** (inference). ~150 enumerated variants, two independent implementations, and a second tool (apfs-fuse) all fail the RFC-3394 integrity check. |
-| **Personal Recovery Key (PRK) → RFC-3394 unwrap** | **FAILS (structural)** | The recovery record is an ordinary KEK record (Apple's standard recovery crypto-user UUID `EBC6C064-0000-11AA-AA11-00306543ECAC`) carrying the **same 16-byte wrapping-context value** as the password KEK, so the same SEP binding applies. (Empirically confirmed 2026-07-28: on a fresh install we CAPTURED the actual Personal Recovery Key and tested it — `libfsapfs`'s recovery-password unlock with the correct PRK still FAILS offline, matching the structural argument.) |
+| **Personal Recovery Key (PRK) → RFC-3394 unwrap** | **FAILS (structural)** | The recovery record is an ordinary KEK record (Apple's standard recovery crypto-user UUID `EBC6C064-0000-11AA-AA11-00306543ECAC`) carrying the **same 16-byte wrapping-context value** as the password KEK, so the same SEP binding applies. (Empirically confirmed: on a fresh install we CAPTURED the actual Personal Recovery Key and tested it — `libfsapfs`'s recovery-password unlock with the correct PRK still FAILS offline, matching the structural argument.) |
 | **Boot once, read the VEK out of guest kernel RAM, then mount `disk.img` offline forever** | **WORKS** | Bulk FileVault decryption in this guest is *software* AES-XTS (no hardware AES engine services bulk reads), so the unwrapped volume key sits in guest kernel memory while the volume is mounted. Extract it, inject it into a patched libfsapfs, mount the image offline thereafter. |
 
 The rest of this document is the byte-level and mechanism detail behind each row.
@@ -103,10 +58,13 @@ The rest of this document is the byte-level and mechanism detail behind each row
 - macOS **26.5.2**, build **25F84**, Apple Silicon, running as a guest under Apple
   Virtualization.framework (via Tart), on a plain `disk.img` (virtio-blk;
   `VZMacOSBootLoader`).
-- **Version-attribution caveat.** The keybag bytes were observed on 26.5.2 (and, for
-  the universality cross-check, 26.3). Earlier macOS was not tested, and the 22-byte
-  KEK metadata predates macOS 26 (apfs-fuse modeled it in 2023), so read "macOS 26" as
-  "observed on 26.x," not "introduced in macOS 26."
+- **Version-attribution caveat.** The keybag byte format is taken from a single 26.5.2
+  sample; a 26.3 guest was the cross-check for the universality tests (Part 5). The
+  original investigation tested no macOS earlier than 26 (later measurements on other
+  versions are in "What a keybag reader must also handle" and the enablement-path
+  comparison in Part 1), and the 22-byte KEK metadata predates macOS 26 (apfs-fuse
+  modeled it in 2023), so read "macOS 26" as "observed on 26.x," not "introduced in
+  macOS 26."
 - Whether the *expanded VEK entry* (Part 1) is tied to the Virtualization.framework
   key-management path or is also present on physical Macs is **untested**.
 
@@ -122,8 +80,8 @@ On a macOS 26 FileVault container:
    as a 6-byte header + a 16-byte, UUID-shaped value. This layout is **not new** —
    apfs-fuse has modeled it since 2023 as `struct key_info_t { uint32_t flags;
    uint8_t unk_04; uint8_t unk_05; uint8_t uuid[16]; }` and tolerates it. But
-   **libfsapfs 20240429 still hard-codes 8 bytes** here and rejects the record
-   outright, with the distinguishing error substring:
+   **libfsapfs 20240429 hard-codes 8 bytes** here and rejects the record
+   outright (fixed upstream in #89, below), with the distinguishing error substring:
    ```
    unsupported KEK metadata attribute value data size: 22
    ```
@@ -134,8 +92,8 @@ On a macOS 26 FileVault container:
    carrying 216 bytes of uncharacterized data. **Neither tool fully models this
    entry:** apfs-fuse's `DecodeVEK()` parses the prefix through `[3]` (the 40-byte
    wrapped VEK) and returns success while ignoring `[4]`–`[8]`, stopping at a literal
-   `// HW encrypt has more here ... TODO`; libfsapfs rejects this sample earlier, on
-   the 22-byte metadata. This entry's byte-level layout is the main format
+   `// HW encrypt has more here ... TODO`; libfsapfs 20240429 rejects this sample
+   earlier, on the 22-byte metadata. This entry's byte-level layout is the main format
    contribution here.
 
 ## Background: the two tools' models of the KEK metadata
@@ -156,7 +114,7 @@ KEKBLOB ::= SEQUENCE {
 }
 ```
 
-The `metadata[2]` field is where the two tools disagree, and where libfsapfs is stale:
+The `metadata[2]` field is where the two tools disagree, and where libfsapfs 20240429 is stale:
 
 - **libfsapfs 20240429** models it as an 8-byte struct
   (`encryption_method` uint32-LE + `unknown1[2]` + `unknown2[1]` + `unknown3[1]`) and
@@ -166,7 +124,7 @@ The `metadata[2]` field is where the two tools disagree, and where libfsapfs is 
   16-byte `uuid`, guarded by `info_len <= 0x16`.
 
 The volumes here carry the 22-byte form, so apfs-fuse accepts it and libfsapfs
-rejects it. Note the first 4 bytes are `flags` in apfs-fuse's model, not
+20240429 rejects it. Note the first 4 bytes are `flags` in apfs-fuse's model, not
 `encryption_method`; the observed value (`73`) is not a valid libfsapfs
 `encryption_method` (`{0, 2, 16}`), consistent with it being a flags/other field.
 
@@ -204,18 +162,15 @@ Length checks: outer `3 + 34 + 10 + 112 = 159 = 0x9f`; keyblob
 16-byte, UUID-shaped value that is byte-identical across all three records observed
 in this container (the two KEK records and the VEK entry), while the *leading* 6
 bytes differ between record types (`49 00 00 00 02 00` in the KEK records,
-`29 00 00 00 01 01` in the VEK entry). That differential fixes the 6/16 boundary.
-apfs-fuse names the 16-byte field `uuid`; whether it identifies a key-wrapping
-context (relevant to the offline-unlock discussion below) is an **inference**, not
-established by the bytes. Sample size is three records in one container.
-
-> **Update 2026-07-28 (see Part 5): this 16-byte value is the per-install virtual-Secure-Enclave
-> fingerprint.** A genuinely-independent install (fresh IPSW → its own machine identity → its own
-> vSEP) carries a **different** value here — `d4ee8731…` vs this container's `96d725ec…` — while it
-> stays byte-identical across BOTH crypto-user records *within* each install. So the "inference"
-> that it is a key-wrapping context is confirmed. It is a per-install **label/fingerprint** of
-> the machine-binding — evidence of it, not the mechanism; the binding itself is the off-disk
-> **vSEP-UID tangle** (a foreign-vSEP reader can't unlock — Part 5).
+`29 00 00 00 01 01` in the VEK entry). That differential fixes the 6/16 boundary
+(sample size: three records in one container). apfs-fuse names the 16-byte field
+`uuid`. **It is the per-install virtual-Secure-Enclave fingerprint** (Part 5): a genuinely-independent install (fresh IPSW → its own machine
+identity → its own vSEP) carries a **different** value here — `d4ee8731…` vs this
+container's `96d725ec…` — while it stays byte-identical across BOTH crypto-user records
+*within* each install. So it does identify a key-wrapping context. It is a per-install
+**label/fingerprint** of the machine-binding — evidence of it, not the mechanism. What is
+measured is that a foreign-vSEP reader can't unlock (Part 5); that the binding itself is an
+off-disk **vSEP-UID transform** is inference, not traced to the vSEP image (Part 2; Confidence).
 
 ## The container VEK entry (`KB_TAG_VOLUME_KEY`) — the under-documented part
 
@@ -262,16 +217,30 @@ What is new here versus a documented KEK record:
 
 apfs-fuse's `DecodeVEK()` parses the prefix through `[3]` and returns success while
 ignoring `[4]`–`[8]` (it stops at `// HW encrypt has more here ... TODO`); libfsapfs
-rejects this sample earlier, on the 22-byte KEK metadata. So the `[4]`–`[8]` layout
-above is, as far as the prior-art check below found, undocumented in public.
+20240429 rejects this sample earlier, on the 22-byte KEK metadata. The upstream fixes
+below let libfsapfs parse the structure, but they leave `[4]`–`[8]` uninterpreted. So
+the `[4]`–`[8]` layout above is, as far as the prior-art check below found,
+undocumented in public.
+
+**The expanded shape is not explained by the FileVault enablement path.** A macOS 12.7.6
+Intel guest with FileVault genuinely enabled through `fdesetup` is legacy shape throughout
+(outer 122, short form, keyblob `[2]` of 8, no `[8]`). Within a single macOS 26 container,
+the Data volume of the OS install is expanded (outer content 384, which is the 388 byte
+record above counted with its tag and length bytes, `0x82`, `[2]` of 22, `[8]` of 184) while
+an added volume encrypted with `diskutil apfs encryptVolume -user disk` is legacy. Creation
+path, volume role and crypto user set all move together there, so that sample does not
+isolate which. Discussion with the libfsapfs and libfvde author is on
+[dfirlabs/apfs-specimens#2](https://github.com/dfirlabs/apfs-specimens/pull/2).
 
 ## Impact on the two tools
 
 - **libfsapfs** (`libfsapfs_key_encrypted_key.c`, version 20240429): enforces
   `value_data_size == 8` on `keyblob[2]` and aborts. It parses both the KEK records
   and the container VEK entry through the same
-  `libfsapfs_key_encrypted_key_read_data`, so it cannot process this sampled keybag.
-  Needs the fixes below.
+  `libfsapfs_key_encrypted_key_read_data`, so that version cannot process this sampled
+  keybag. The fixes below, merged upstream in #89 and included in release 20260921
+  (which also adds the plaintext-keybag check described further down), let it parse the
+  structure; the extra fields `[4]`–`[8]` stay uninterpreted.
 - **apfs-fuse** (`ApfsLib/KeyMgmt.cpp`, pinned at commit `66b86bd5`): accepts the
   22-byte KEK metadata (`key_info_t`), so it parses the KEK records; but its
   `DecodeVEK()` does not handle the expanded container VEK entry (the `// … TODO`).
@@ -282,7 +251,7 @@ above is, as far as the prior-art check below found, undocumented in public.
 
 To bring libfsapfs 20240429 up to parsing a macOS 26 keybag (verified against a
 patched build that reads both record types). **Items 1 to 5 landed upstream as
-[libyal/libfsapfs#89](https://github.com/libyal/libfsapfs/pull/89), merged 2026-09-13**,
+[libyal/libfsapfs#89](https://github.com/libyal/libfsapfs/pull/89)**,
 so a current libfsapfs no longer needs them applied by hand:
 
 1. **DER long-form length endianness (upstream bug).** libfsapfs reads `0x82`
@@ -313,6 +282,37 @@ so a current libfsapfs no longer needs them applied by hand:
 
 apfs-fuse would separately need `DecodeVEK()` extended past its `TODO` for the
 `[4]`–`[8]` fields.
+
+## What a keybag reader must also handle
+
+The byte format above is from Virtualization.framework guests. Across other macOS versions
+and hardware, "parse the keybag records" is not a single path.
+
+**The container keybag is sometimes stored PLAINTEXT, and decrypting it destroys it.**
+On a macOS 14.8.7 guest the container keybag verifies its own APFS Fletcher-64 and carries
+the `keys` object type as read, with no decryption. libfsapfs 20240429 decrypts it unconditionally, so
+it turns a valid plaintext keybag into garbage. Filed as
+[libyal/libfsapfs#90](https://github.com/libyal/libfsapfs/issues/90); the maintainer added a
+check for an unencrypted container keybag in release 20260921, in place of the proposed
+[PR #91](https://github.com/libyal/libfsapfs/pull/91). A reader has to decide whether the block needs decrypting
+at all, and the honest test is the block's own checksum plus object type.
+
+**On PHYSICAL Apple Silicon the container keybag did not decrypt at all.** Measured on an
+M1 with a real Secure Enclave, macOS 26.6.2, FileVault on: 42 (key, tweak) combinations, the
+container UUID plus all five volume UUIDs across 7 tweak conventions including libfsapfs's
+own, every one rejected by the decrypted block's own Fletcher-64 and object type. Every
+container keybag from a VM or a software encrypted disk image that is encrypted on disk does
+decrypt, across macOS 10.15.7, 12.7.6, 13.7.8, 15.7.7 and 26.6.2 and both architectures, so
+the instrument returns a yes on demand. No mechanism is established; a Secure Enclave held
+media key is a hypothesis only, and it is one machine on one build. It also does not separate
+"physical" from "Apple Silicon with a real Secure Enclave", since no VM in the set has one.
+
+**Two parsing traps that will silently produce a wrong answer.** Keybag entries begin at
+offset **48**, not 40: `kb_locker` carries `padding[8]` after `kl_nbytes`, and at offset 40
+the walk finds no type 2 entry in any block. And **block 0's superblock can be stale**; the
+live `nx_keylocker` pointer must come from scanning the checkpoint descriptor area for the
+highest transaction id. Measured on a macOS 26.6.2 guest: after `fdesetup enable` the keylocker moved while block
+0 stayed behind, so parsing block 0 reported zero VEK records on a machine with FileVault on.
 
 ---
 
@@ -352,8 +352,8 @@ VM's identity is derived from the host's Secure Enclave, and KEK-wrapping is
 plausibly handled by the guest's **out-of-process virtual Secure Enclave (vSEP)**,
 which exists only while the VM runs. On-disk corroboration: the Preboot volume
 carries an `apticket…im4m` (an Image4 ticket bound to the VM's exact ECID), and the
-16-byte metadata value in the keybag records is a candidate wrapping-context
-identifier. **This SEP-binding is INFERENCE — it was not traced to the vSEP image**
+16-byte metadata value in the keybag records is a per-install fingerprint of the machine
+binding (Part 1). **This SEP-binding is INFERENCE — it was not traced to the vSEP image**
 (that would require reverse-engineering the coprocessor image itself, a separate
 target). It is, however, a useful correction to the intuition that "a VM has no
 Secure Enclave, so its FileVault must be plain software-wrapped and
@@ -366,8 +366,9 @@ The Personal Recovery Key does **not** provide an offline shortcut here either. 
 recovery record is structurally an ordinary KEK record — same 162-byte shape, same
 22-byte metadata with the same shared 16-byte value — keyed to Apple's **standard
 recovery crypto-user UUID `EBC6C064-0000-11AA-AA11-00306543ECAC`** (visible in the
-appendix hex). We did **not** hold the actual recovery key, so we did not run a
-correct-PRK unwrap directly — but the argument is **structural, and decisive**: both
+appendix hex). For this sample container we did not hold the recovery key; on a separate
+fresh install the real PRK was captured and tested, and `libfsapfs`'s recovery-password
+unlock with the correct PRK still FAILS offline. The argument is also **structural**: both
 KEK records carry the **same 16-byte wrapping-context value** (`96d725ec…`), so whatever
 binds the password KEK binds the recovery KEK. The recovery path is SEP-bound the same
 way. (Candidate PRK derivation/normalization sweeps *without* the real key fail
@@ -481,8 +482,7 @@ For an AES-XTS context, the two key schedules are **contiguous** at fixed offset
 - **Tweak-key schedule: base `ctx+0x108`.** Same shape, another 240 bytes.
 
 The round keys are **contiguous** — there is no working state interleaved between
-them (an earlier pass mis-described the layout that way; it is a plain contiguous
-schedule).
+them; it is a plain contiguous schedule.
 
 **Encryption vs decryption schedule.** An *encryption* schedule holds the raw key at
 round 0, so `ctx[base : base+32]` is the raw 32-byte AES-256 key. A *decryption*
@@ -498,10 +498,9 @@ VEK = ctx[dataBase : dataBase+klen]  ‖  ctx[tweakBase : tweakBase+klen]
 ```
 
 **A decoy to filter out.** A zero-*data*-key AES-256-XTS context fires constantly
-(an integrity / sealed-volume / self-test op) and an earlier extraction pass
-dismissed the real Data key as this "no-op decoy," precisely *because* it also has a
-zero data key. The resolution: the Data volume's VEK genuinely has an all-zero
-data-cipher half — the entropy lives entirely in the **tweak** key. What
+(an integrity / sealed-volume / self-test op), and it is easy to dismiss the real Data key
+as this "no-op decoy," precisely *because* it also has a zero data key (Part 4). The Data
+volume's VEK genuinely has an all-zero data-cipher half — the entropy lives entirely in the **tweak** key. What
 distinguishes the real Data key from a self-test context is therefore the **tweak,
 not the data key**. So do not filter on "non-zero data key"; sample many distinct
 contexts and **verify every candidate against the disk with the oracle** (below).
@@ -563,8 +562,7 @@ the RFC-3394 output is used directly). The 32-byte `xts_seed` is consistent with
 observed runtime key being **`(32 zero bytes) ‖ (32-byte derived value)`**: the
 derived value supplies the AES-256 **tweak** half, and the **data** half is the
 hardcoded all-zero AES-256 key (matching the systematic zero-data-key result — see
-Part 5). This resolves the earlier "why 32 on disk but 64 in RAM?" question in
-principle: the on-disk 32-byte VEK is not the runtime key, it is the HKDF *input*.
+Part 5). This answers "why 32 on disk but 64 in RAM?" in principle: the on-disk 32-byte VEK is not the runtime key, it is the HKDF *input*.
 
 **Status: characterized from static disassembly (INFERENCE), not yet proven
 end-to-end.** The chain above is read from the 26.3 kernel, not reproduced
@@ -630,7 +628,7 @@ their own VM.
 
 ---
 
-# Part 5 — Universality: the VEK is not universal, and neither is the account KEK — both are vSEP/machine-bound (the "deterministic KEK" was clone-inheritance; corrected 2026-07-28)
+# Part 5 — Universality: the VEK is not universal, and neither is the account KEK — both are vSEP/machine-bound
 
 A separate test settled whether the recovered key is anything like an Apple-wide
 constant. It is not — but the result has a second half that is more interesting for
@@ -648,7 +646,7 @@ previously-recovered VEK against its Data volume via the patched oracle.
   the VEK / tweak is NOT a universal Apple constant.** (Where a single recovered VEK
   *had* decrypted several sibling VMs, that was **copy-on-write clone inheritance**:
   they all descended from one base image whose FileVault was enabled once.)
-- **The second half — CORRECTED 2026-07-28: the "deterministic KEK" was
+- **The second half: identical KEK records across these volumes are
   CLONE-INHERITANCE, and the account KEK is vSEP/machine-bound.** The two volumes
   compared here (the original and the "freshly enabled" clone) were BOTH descended from
   the same upstream `macos-tahoe-base` image, and a Tart copy-on-write clone **inherits
@@ -663,19 +661,19 @@ previously-recovered VEK against its Data volume via the patched oracle.
   crypto-user records (admin + Personal Recovery) *within* an install and differs
   *across* installs: it is the **per-install vSEP fingerprint.** Confirmed
   operationally: a foreign-vSEP reader **rejects the correct passphrase AND the correct
-  Personal Recovery Key.** [FACT, 2026-07-28]
+  Personal Recovery Key.** [FACT]
 - **⇒ "Universal same-account offline-unlock" is DISPROVEN for independent machines.**
   One machine's account KEK does not unlock another machine's volume, even with
   identical username + password. Universality holds ONLY within a **shared-vSEP clone
-  family** (volumes descended from one base image / sharing a machine identity). The
-  earlier "different-VEK-same-KEK-record rules out clone-inheritance" reasoning was
-  flawed: re-enabling FileVault mints a fresh VEK while the clone-inherited KEK record
-  stays fixed, so "different-VEK-same-record" is fully consistent with clone-inheritance.
-- **What IS now demonstrated end-to-end (2026-07-28): the pristine-target offline-access
+  family** (volumes descended from one base image / sharing a machine identity). A
+  different VEK with the same KEK record does not rule out clone-inheritance:
+  re-enabling FileVault mints a fresh VEK while the clone-inherited KEK record stays
+  fixed, so "different-VEK-same-record" is fully consistent with clone-inheritance.
+- **What IS demonstrated end-to-end: the pristine-target offline-access
   chain, on a genuinely-new volume.** On a fresh macOS 26.6 install (distinct UUID, its
   own vSEP, genuine software FileVault): the reader is a **CoW clone** (which shares the
   target's vSEP) → the clone boots and its Data unlocks via macOS's **FileVault remote
-  unlock over SSH** — the ORIGINAL is never booted or mounted → the VEK/tweak is read
+  unlock over SSH** — the ORIGINAL is never booted or written → the VEK/tweak is read
   from the clone's kernel RAM via a live `dtrace` of the software AES-XTS decrypt path
   (the data-cipher half reads all-zero there too, per the systematic zero-data-key
   result) → the clone is shut down → the **untouched
@@ -707,8 +705,8 @@ under a publicly-known constant (all-zero) key — effectively a fixed, public
 permutation — so confidentiality of these Data volumes rests **entirely** on the secret
 tweak key plus the host `disk.img` boundary, not on any per-volume secret *data* key.
 (n = 3 volumes across 2 independent vSEP lineages — a strong systematic inference for the
-zero data key; the specific tweak is per-enable and carries no cross-volume value, so no
-literal tweak is published here.)
+zero data key; the specific tweak is per-enable and carries no cross-volume value. Part 3
+publishes the disposable sample volume's tweak; the other volumes' tweaks are not published.)
 
 ---
 
@@ -788,7 +786,7 @@ you own (`VZVirtualMachine.saveMachineStateTo`) and carve the key offline with a
 known-plaintext XTS oracle — but **this was not executed here, and it is in tension with
 the save-state being reported hardware-encrypted / host-bound (Part 4); whether the
 serialized guest RAM is carveable in the clear is untested.** In every case the original
-disk is never mounted or written.
+disk is never booted or written; it is mounted only offline and read-only, for verification.
 
 ---
 
@@ -800,9 +798,10 @@ disk is never mounted or written.
   the length checks; the libfsapfs parser bugs (DER big-endian, nested long-form,
   22-byte metadata, `[4]`/`[5]` guards); the container keybag opening with no secret
   (container-UUID-derived key) **on Virtualization.framework guests and software
-  encrypted disk images**. See the 2026-09-14 status block: the container keybag is
-  sometimes stored PLAINTEXT, where decrypting it destroys it, and on a physical
-  Apple Silicon Mac it did not decrypt with the container UUID at all.
+  encrypted disk images**. Two exceptions (Part 1, "What a keybag reader must also
+  handle"): the container keybag is sometimes stored PLAINTEXT, where decrypting it
+  destroys it, and on a physical Apple Silicon Mac it did not decrypt with the container
+  UUID at all.
 - Password offline unwrap fails the RFC-3394 integrity check with the correct password
   (~150-combo sweep, cross-checked with two independent unwrap implementations).
 - Bulk FileVault decryption in this guest is software AES-XTS, and the unwrapped VEK
@@ -828,13 +827,13 @@ disk is never mounted or written.
 
 - That the guest FileVault KEK-wrapping is specifically SEP / vSEP-transformed.
   Well-supported — every enumerated offline unwrap fails; the Preboot `apticket…im4m`
-  binds to the exact ECID; the 16-byte metadata value is a candidate wrapping-context
-  id — but **not line-traced to the vSEP image** (that is a separate reversing
+  binds to the exact ECID; the 16-byte metadata value is a per-install vSEP
+  fingerprint — but **not line-traced to the vSEP image** (that is a separate reversing
   target).
 - The relationship between the 32-byte on-disk VEK and the 64-byte runtime key (the
   matching 32-byte non-zero half is suggestive, not confirmed).
 - That the PRK path is SEP-bound like the password path — structural (both KEK records
-  carry the same 16-byte wrapping-context value), now with empirical support: a separate
+  carry the same 16-byte wrapping-context value), with empirical support: a separate
   fresh install's real PRK was tested and also failed offline (see TL;DR).
 - That the zero data key is systematic across *all* VZ FileVault volumes (beyond the three
   measured) — strongly supported at n = 3 (two lineages), not proven beyond the sample.
@@ -843,7 +842,7 @@ disk is never mounted or written.
   26.3 kernel, **not yet reproduced end-to-end** against the two known VEKs. The `info`
   string, the `L = 32` length, and the exact split into (zero data ‖ derived tweak) are
   characterized-not-confirmed.
-- **DISPROVEN** (moved out of inference): that a single extracted KEK yields a *universal*
+- **DISPROVEN**: that a single extracted KEK yields a *universal*
   (same-account) offline unlock. The `fv_hw_crypt` device-key transform is SEP-bound — the
   master key is tangled with the off-disk vSEP UID — so no on-disk-only universal unlock
   exists across independently-created machines (see the Verification-status header + Part 5).
@@ -855,13 +854,15 @@ APFS asciidoc spec; Joe Sylve's APFS series; Eclectic Light's FileVault corpus;
 Elcomsoft / Passware / hashcat; mac_apt / plaso.
 
 - The **22-byte KEK metadata with a 16-byte UUID** is **prior art** — apfs-fuse's
-  `key_info_t` (commit `be0f05af`, 2023). It is documented here only because
-  libfsapfs still lacks it.
+  `key_info_t` (commit `be0f05af`, 2023). It is documented here because libfsapfs
+  20240429 lacked it (fixed upstream by PR #89).
 - The **expanded container VEK entry** (`[4]` 16B, `[5]` 3B, new tags `[6]`/`[7]`/
-  `[8]`, long-form lengths) is **not** handled by either tool (apfs-fuse's
-  `// … TODO`) and returns no hits on web search, GitHub code search, or the issue
-  trackers — it appears undocumented in public at the byte level.
-- The **libfsapfs DER long-form endianness bug** does not appear to be reported.
+  `[8]`, long-form lengths) is **not** fully interpreted by either tool: apfs-fuse
+  stops at its `// … TODO`, and libfsapfs since PR #89 parses the structure but
+  leaves `[4]`–`[8]` uninterpreted. It returns no hits on web search, GitHub code
+  search, or the issue trackers — it appears undocumented in public at the byte level.
+- The **libfsapfs DER long-form endianness bug** did not appear to have been reported; its
+  fix is item 1 of those that landed in PR #89.
 - Eclectic Light confirms macOS 26 *changed* FileVault key management, but only
   conceptually — no byte-level format.
 
